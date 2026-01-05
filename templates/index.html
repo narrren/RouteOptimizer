@@ -1,0 +1,1501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RouteOptimizer - Intercity Delivery Route Planner</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script>
+        const apiKey = '{{ api_key }}';
+        let map = null;
+        let directionsService = null;
+        let directionsRenderer = null;
+        let stops = [];
+        let stopsData = []; // Array of {city, priority, order}
+        let currentRoutes = null;
+        let routePolylines = []; // Store all route polylines
+        let mapMarkers = []; // Store all map markers
+        let routeColors = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4'];
+        let trafficLayer = null;
+
+        // Simple polyline decoder
+        function decodePolyline(encoded) {
+            const poly = [];
+            let index = 0, len = encoded.length;
+            let lat = 0, lng = 0;
+
+            while (index < len) {
+                let b, shift = 0, result = 0;
+                do {
+                    b = encoded.charCodeAt(index++) - 63;
+                    result |= (b & 0x1f) << shift;
+                    shift += 5;
+                } while (b >= 0x20);
+                const dlat = ((result & 1) !== 0) ? ~(result >> 1) : (result >> 1);
+                lat += dlat;
+
+                shift = 0;
+                result = 0;
+                do {
+                    b = encoded.charCodeAt(index++) - 63;
+                    result |= (b & 0x1f) << shift;
+                    shift += 5;
+                } while (b >= 0x20);
+                const dlng = ((result & 1) !== 0) ? ~(result >> 1) : (result >> 1);
+                lng += dlng;
+
+                poly.push(new google.maps.LatLng(lat * 1e-5, lng * 1e-5));
+            }
+            return poly;
+        }
+
+        // Theme management
+        function getTheme() {
+            return localStorage.getItem('theme') || 'dark';
+        }
+
+        function setTheme(theme) {
+            localStorage.setItem('theme', theme);
+            document.documentElement.setAttribute('data-theme', theme);
+            updateThemeIcon(theme);
+        }
+
+        function toggleTheme() {
+            const currentTheme = getTheme();
+            const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
+            setTheme(newTheme);
+        }
+
+        function updateThemeIcon(theme) {
+            const icon = document.getElementById('theme-icon');
+            if (icon) {
+                icon.textContent = theme === 'dark' ? '🌙' : '☀️';
+            }
+        }
+
+        // Initialize theme on load
+        document.addEventListener('DOMContentLoaded', function() {
+            setTheme(getTheme());
+        });
+
+        // Initialize map when Google Maps API loads
+        function initMap() {
+            const mapElement = document.getElementById('map');
+            const placeholder = document.getElementById('map-placeholder');
+            
+            if (!apiKey || apiKey === '' || apiKey === 'your_api_key_here') {
+                // Show placeholder if no API key
+                if (placeholder) placeholder.style.display = 'block';
+                return;
+            }
+
+            // Hide placeholder
+            if (placeholder) placeholder.style.display = 'none';
+
+            // Initialize map centered on India (for intercity delivery)
+            map = new google.maps.Map(mapElement, {
+                zoom: 6,
+                center: { lat: 20.5937, lng: 78.9629 }, // India center
+                mapTypeControl: true,
+                streetViewControl: false,
+                fullscreenControl: true,
+                zoomControl: true,
+                mapTypeId: google.maps.MapTypeId.ROADMAP
+            });
+            
+            // Expose map globally for UI helpers
+            window.map = map;
+
+            // Enable traffic layer for real-time traffic visualization
+            trafficLayer = new google.maps.TrafficLayer();
+            trafficLayer.setMap(map);
+
+            directionsService = new google.maps.DirectionsService();
+            // Don't use directionsRenderer, we'll draw routes manually
+            
+            // Resize map when tab becomes visible
+            setTimeout(() => {
+                if (map) {
+                    google.maps.event.trigger(map, 'resize');
+                }
+            }, 100);
+        }
+
+        // Only load Google Maps if API key is provided
+        if (apiKey && apiKey !== '' && apiKey !== 'your_api_key_here') {
+            const script = document.createElement('script');
+            script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=places,directions,geometry&callback=initMap`;
+            script.async = true;
+            script.defer = true;
+            document.head.appendChild(script);
+        }
+    </script>
+    <style>
+        :root {
+            --bg-primary: #1a1a1a;
+            --bg-secondary: #2d2d2d;
+            --bg-tertiary: #3a3a3a;
+            --text-primary: #ffffff;
+            --text-secondary: #b0b0b0;
+            --text-muted: #888888;
+            --border-color: #404040;
+            --accent-primary: #667eea;
+            --accent-secondary: #764ba2;
+            --warning-bg: #3d2e1f;
+            --warning-text: #ffa500;
+            --error-bg: #3d1f1f;
+            --error-text: #ff6b6b;
+            --success-bg: #1f3d2e;
+            --success-text: #4ade80;
+        }
+
+        [data-theme="light"] {
+            --bg-primary: #ffffff;
+            --bg-secondary: #f8f9fa;
+            --bg-tertiary: #e9ecef;
+            --text-primary: #1a1a1a;
+            --text-secondary: #4a4a4a;
+            --text-muted: #888888;
+            --border-color: #e0e0e0;
+            --accent-primary: #667eea;
+            --accent-secondary: #764ba2;
+            --warning-bg: #fff3cd;
+            --warning-text: #856404;
+            --error-bg: #fee;
+            --error-text: #c33;
+            --success-bg: #d4edda;
+            --success-text: #155724;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            transition: background-color 0.3s ease, color 0.3s ease, border-color 0.3s ease;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, var(--accent-primary) 0%, var(--accent-secondary) 100%);
+            min-height: 100vh;
+            padding: 20px;
+            color: var(--text-primary);
+        }
+
+        .theme-toggle {
+            position: fixed;
+            top: 30px;
+            right: 30px;
+            z-index: 1000;
+            background: var(--bg-secondary);
+            border: 2px solid var(--border-color);
+            border-radius: 50%;
+            width: 50px;
+            height: 50px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.5em;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+
+        .theme-toggle:hover {
+            transform: scale(1.1);
+            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4);
+        }
+
+        .container {
+            max-width: 1600px;
+            margin: 0 auto;
+            background: var(--bg-primary);
+            border-radius: 16px;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+            overflow: hidden;
+        }
+
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 25px 30px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            position: sticky;
+            top: 0;
+            z-index: 1000;
+        }
+
+        .header-content {
+            max-width: 1400px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .header-left {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+        }
+
+        .header-logo {
+            font-size: 1.8em;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .header-title {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .header-title h1 {
+            font-size: 1.8em;
+            margin: 0;
+            font-weight: 700;
+            letter-spacing: -0.5px;
+        }
+
+        .header-title p {
+            font-size: 0.85em;
+            margin: 3px 0 0 0;
+            opacity: 0.9;
+            font-weight: 400;
+        }
+
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+        }
+
+        .theme-toggle {
+            background: rgba(255, 255, 255, 0.2);
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            border-radius: 8px;
+            padding: 10px 15px;
+            cursor: pointer;
+            font-size: 1.2em;
+            transition: all 0.3s;
+            backdrop-filter: blur(10px);
+        }
+
+        .theme-toggle:hover {
+            background: rgba(255, 255, 255, 0.3);
+            transform: scale(1.05);
+        }
+
+        .tabs {
+            display: flex;
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border-color);
+            padding: 0 30px;
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        .tab {
+            flex: 1;
+            padding: 18px 25px;
+            text-align: center;
+            cursor: pointer;
+            background: transparent;
+            border: none;
+            border-bottom: 3px solid transparent;
+            font-size: 0.95em;
+            font-weight: 600;
+            color: var(--text-secondary);
+            transition: all 0.3s ease;
+            position: relative;
+        }
+
+        .tab:hover {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+        }
+
+        .tab.active {
+            color: var(--accent-primary);
+            border-bottom-color: var(--accent-primary);
+            background: var(--bg-primary);
+        }
+
+        .tab.active::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 2px;
+            background: var(--accent-primary);
+        }
+
+        .tab-content {
+            display: none;
+            padding: 0;
+            min-height: 600px;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+        }
+
+        .tab-content.active {
+            display: block;
+        }
+
+        .content-grid {
+            display: grid;
+            grid-template-columns: 420px 1fr;
+            gap: 25px;
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 30px;
+        }
+
+        .sidebar {
+            background: var(--bg-secondary);
+            padding: 28px;
+            border-radius: 12px;
+            height: fit-content;
+            border: 1px solid var(--border-color);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+        }
+
+        .form-group {
+            margin-bottom: 22px;
+        }
+
+        .form-group label {
+            display: block;
+            margin-bottom: 10px;
+            font-weight: 600;
+            color: var(--text-primary);
+            font-size: 0.9em;
+            letter-spacing: 0.2px;
+        }
+
+        .form-group small {
+            display: block;
+            margin-top: 6px;
+            font-size: 0.8em;
+            color: var(--text-muted);
+            font-weight: 400;
+        }
+
+        .form-group input, .form-group select {
+            width: 100%;
+            padding: 12px 14px;
+            border: 1.5px solid var(--border-color);
+            border-radius: 8px;
+            font-size: 0.95em;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            transition: all 0.3s;
+            box-sizing: border-box;
+        }
+
+        .form-group input:focus, .form-group select:focus {
+            outline: none;
+            border-color: var(--accent-primary);
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+        }
+
+
+        .form-group input::placeholder {
+            color: var(--text-muted);
+        }
+
+        .form-group small {
+            display: block;
+            margin-top: 5px;
+            color: var(--text-muted);
+            font-size: 0.85em;
+        }
+
+        .stops-list {
+            margin: 15px 0;
+            max-height: 200px;
+            overflow-y: auto;
+        }
+
+        .stop-item {
+            background: var(--bg-primary);
+            padding: 10px;
+            margin: 5px 0;
+            border-radius: 5px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            border: 1px solid var(--border-color);
+            color: var(--text-primary);
+        }
+
+        .stop-item-content {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex: 1;
+        }
+
+        .stop-item-controls {
+            display: flex;
+            gap: 5px;
+            align-items: center;
+        }
+
+        .move-btn {
+            background: var(--accent-primary);
+            color: white;
+            border: none;
+            padding: 5px 8px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 0.85em;
+            transition: background 0.2s;
+        }
+
+        .move-btn:hover {
+            opacity: 0.8;
+        }
+
+        .priority-select {
+            padding: 4px 8px;
+            border: 1px solid var(--border-color);
+            border-radius: 5px;
+            background: var(--bg-secondary);
+            color: var(--text-primary);
+            font-size: 0.8em;
+            cursor: pointer;
+        }
+
+        .priority-high {
+            border-left: 3px solid #dc3545;
+        }
+
+        .priority-medium {
+            border-left: 3px solid #ffc107;
+        }
+
+        .priority-low {
+            border-left: 3px solid #28a745;
+        }
+
+        .stop-item .remove-btn {
+            background: #dc3545;
+            color: white;
+            border: none;
+            padding: 5px 10px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 0.85em;
+            transition: background 0.2s;
+        }
+
+        .stop-item .remove-btn:hover {
+            background: #c82333;
+        }
+
+        .route-toggle-controls {
+            margin-bottom: 15px;
+            padding: 15px;
+            background: var(--bg-secondary);
+            border-radius: 10px;
+            border: 1px solid var(--border-color);
+        }
+
+        .route-toggle-btn {
+            padding: 8px 15px;
+            margin: 5px;
+            border: 2px solid var(--border-color);
+            border-radius: 8px;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            cursor: pointer;
+            font-size: 0.9em;
+            transition: all 0.2s;
+        }
+
+        .route-toggle-btn.active {
+            background: var(--accent-primary);
+            color: white;
+            border-color: var(--accent-primary);
+        }
+
+        .route-toggle-btn:hover {
+            border-color: var(--accent-primary);
+        }
+
+        .badge.fuel-efficient {
+            background: #17a2b8;
+            color: white;
+        }
+
+        .traffic-info {
+            margin: 10px 0;
+            padding: 10px;
+            border-radius: 5px;
+            font-size: 0.9em;
+        }
+
+        .traffic-none {
+            background: #d4edda;
+            color: #155724;
+            border-left: 3px solid #28a745;
+        }
+
+        .traffic-light {
+            background: #fff3cd;
+            color: #856404;
+            border-left: 3px solid #ffc107;
+        }
+
+        .traffic-moderate {
+            background: #ffeaa7;
+            color: #d63031;
+            border-left: 3px solid #f39c12;
+        }
+
+        .traffic-heavy {
+            background: #f8d7da;
+            color: #721c24;
+            border-left: 3px solid #dc3545;
+        }
+
+        .obstacles-list {
+            margin-top: 10px;
+            padding: 10px;
+            background: var(--error-bg);
+            border-radius: 5px;
+            font-size: 0.85em;
+        }
+
+        .obstacle-item {
+            margin: 5px 0;
+            padding: 5px;
+            background: var(--bg-primary);
+            border-radius: 3px;
+        }
+
+        .traffic-toggle {
+            margin-bottom: 15px;
+            padding: 10px;
+            background: var(--bg-secondary);
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .traffic-toggle label {
+            margin: 0;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .traffic-toggle input[type="checkbox"] {
+            width: auto;
+            cursor: pointer;
+        }
+
+        .btn {
+            width: 100%;
+            padding: 14px 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            border: none;
+            border-radius: 8px;
+            font-size: 1.1em;
+            font-weight: 600;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+            margin-top: 10px;
+        }
+
+        .btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+        }
+
+        .btn:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        #map {
+            width: 100%;
+            height: 700px;
+            border-radius: 10px;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+        }
+
+        .route-comparison {
+            margin-top: 20px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 15px;
+        }
+
+        .route-card {
+            background: var(--bg-secondary);
+            padding: 22px;
+            border-radius: 12px;
+            border-top: 4px solid;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+            border: 1px solid var(--border-color);
+            color: var(--text-primary);
+            margin-bottom: 18px;
+            transition: all 0.3s ease;
+        }
+
+        .route-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
+        }
+
+        .route-card.fastest {
+            border-top-color: #28a745;
+        }
+
+        .route-card.shortest {
+            border-top-color: #007bff;
+        }
+
+        .route-card.toll-free {
+            border-top-color: #ffc107;
+        }
+
+        .route-card h3 {
+            margin-bottom: 10px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: var(--text-primary);
+        }
+
+        .badge {
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-size: 0.8em;
+            font-weight: 600;
+        }
+
+        .badge.fastest {
+            background: #28a745;
+            color: white;
+        }
+
+        .badge.shortest {
+            background: #007bff;
+            color: white;
+        }
+
+        .badge.toll-free {
+            background: #ffc107;
+            color: #333;
+        }
+
+        .route-info {
+            margin: 10px 0;
+            font-size: 0.95em;
+            color: var(--text-secondary);
+        }
+
+        .loading {
+            text-align: center;
+            padding: 40px;
+            color: var(--text-secondary);
+        }
+
+        .error {
+            background: var(--error-bg);
+            color: var(--error-text);
+            padding: 15px;
+            border-radius: 8px;
+            margin: 20px 0;
+            border-left: 4px solid var(--error-text);
+        }
+
+        .api-key-warning {
+            background: var(--warning-bg);
+            color: var(--warning-text);
+            padding: 15px;
+            border-radius: 8px;
+            margin: 20px 0;
+            border-left: 4px solid var(--warning-text);
+            font-size: 0.9em;
+        }
+
+        .api-key-warning a {
+            color: var(--warning-text);
+            text-decoration: underline;
+        }
+
+        .api-key-warning code {
+            background: var(--bg-primary);
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 0.9em;
+        }
+
+        .add-stop-form {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+
+        .add-stop-form input {
+            flex: 1;
+        }
+
+        .add-stop-form button {
+            padding: 12px 20px;
+            background: #28a745;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            transition: background 0.2s;
+        }
+
+        .add-stop-form button:hover {
+            background: #218838;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="header-content">
+                <div class="header-left">
+                    <div class="header-logo">🚛</div>
+                    <div class="header-title">
+                        <h1>RouteOptimizer</h1>
+                        <p>Intercity Delivery Route Planner</p>
+                    </div>
+                </div>
+                <div class="header-right">
+                    <button class="theme-toggle" onclick="toggleTheme()" id="theme-toggle" title="Toggle theme">
+                        <span id="theme-icon">🌙</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div class="tabs">
+            <button class="tab active" onclick="switchTab('config')">⚙️ Configuration & Routes</button>
+            <button class="tab" onclick="switchTab('map')">🗺️ Interactive Map</button>
+        </div>
+
+        <!-- Configuration Tab -->
+        <div id="config-tab" class="tab-panel active" role="tabpanel" aria-labelledby="config-tab">
+            <div class="app-main">
+                <aside class="config-panel">
+                    <div id="api-warning" class="api-key-warning" style="display: none;">
+                        <strong>⚠️ Google Maps API Key Required</strong><br><br>
+                        <strong>Quick Setup:</strong><br>
+                        1. Get API key from: <a href="https://console.cloud.google.com/google/maps-apis" target="_blank">Google Cloud Console</a><br>
+                        2. Enable these APIs: Maps JavaScript API, Geocoding API, Directions API<br>
+                        3. Open the <code>.env</code> file in this folder<br>
+                        4. Add: <code>GOOGLE_MAPS_API_KEY=your_key_here</code><br>
+                        5. Restart the server<br><br>
+                        <small>💡 The .env file is in: C:\Users\naren\Desktop\RouteOptimizer\.env</small>
+                    </div>
+
+                    <form id="routeForm">
+                        <div class="form-group">
+                            <label for="warehouse">Warehouse Location</label>
+                            <input type="text" id="warehouse" name="warehouse" placeholder="e.g., New York, NY" required>
+                            <small>Starting point for all deliveries</small>
+                        </div>
+
+                        <div class="form-group">
+                            <label>Delivery Cities (Drag to reorder, set priority)</label>
+                            <div class="add-stop-form">
+                                <input type="text" id="newStop" placeholder="Enter city name (e.g., Boston, MA)">
+                                <button type="button" onclick="addStop()">Add</button>
+                            </div>
+                            <div class="stops-list" id="stopsList"></div>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="routeType">Route Preference</label>
+                            <select id="routeType" name="routeType">
+                                <option value="fastest">Fastest Route</option>
+                                <option value="shortest">Shortest Distance</option>
+                                <option value="toll-free">Avoid Tolls</option>
+                                <option value="compare">Compare All Options</option>
+                            </select>
+                        </div>
+
+                        <button type="submit" class="btn" id="optimizeBtn">
+                            🚀 Optimize Routes
+                        </button>
+                    </form>
+                </aside>
+
+                <main class="route-cards-container">
+                    <div id="loading" class="loading-state" style="display: none;">
+                        <div class="loading-spinner"></div>
+                        <p>Calculating optimal routes...</p>
+                    </div>
+
+                    <div id="error" class="error-state" style="display: none;" role="alert"></div>
+
+                    <div id="config-info" class="empty-state">
+                        <div class="empty-state-icon">📍</div>
+                        <h2 style="color: var(--text); margin-bottom: 8px;">Configure Your Delivery Route</h2>
+                        <p>Enter your warehouse location and add delivery cities to get started.</p>
+                        <p style="margin-top: 8px; font-size: 0.9em; color: var(--muted);">
+                            The system will compare multiple route options and show you the fastest, shortest, and toll-free routes.
+                        </p>
+                    </div>
+
+                    <section id="routeComparison" style="display: none;" aria-label="Route comparison"></section>
+                </main>
+            </div>
+        </div>
+
+        <!-- Interactive Map Tab -->
+        <div id="map-tab" class="tab-panel" role="tabpanel" aria-labelledby="map-tab">
+            <div class="map-panel">
+                <div id="map-placeholder" class="empty-state" style="display: none;">
+                    <div class="empty-state-icon">🗺️</div>
+                    <h2>Interactive Map</h2>
+                    <p>Configure your API key and optimize routes to see the map.</p>
+                </div>
+                <div id="map" style="width: 100%; height: 100%; min-height: 600px;"></div>
+                <div class="map-toolbar" id="route-toggle-controls" style="display: none;">
+                    <div class="toolbar-control">
+                        <label>
+                            <input type="checkbox" id="trafficLayerToggle" checked>
+                            <span>Show Real-Time Traffic</span>
+                        </label>
+                    </div>
+                    <div class="toolbar-control">
+                        <button class="btn-icon" onclick="toggleAllRoutes()" style="width: 100%; justify-content: flex-start;">
+                            <span>Show All Routes</span>
+                        </button>
+                    </div>
+                    <div id="route-toggle-buttons"></div>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        // Variables are already declared in the initMap script above
+        // map, directionsService, directionsRenderer, stops, currentRoutes
+
+        function switchTab(tabName) {
+            // Update tab panels
+            document.querySelectorAll('.tab-panel').forEach(panel => {
+                panel.classList.remove('active');
+            });
+            document.querySelectorAll('.app-tab').forEach(btn => {
+                btn.classList.remove('active');
+                btn.setAttribute('aria-selected', 'false');
+            });
+
+            const targetPanel = document.getElementById(tabName + '-tab');
+            const targetTab = document.querySelector(`.app-tab[data-panel="${tabName}-tab"]`);
+            
+            if (targetPanel) targetPanel.classList.add('active');
+            if (targetTab) {
+                targetTab.classList.add('active');
+                targetTab.setAttribute('aria-selected', 'true');
+            }
+
+            // Resize map when switching to map tab
+            if (tabName === 'map' && map && typeof google !== 'undefined') {
+                setTimeout(() => {
+                    google.maps.event.trigger(map, 'resize');
+                    // Re-center map if needed
+                    if (map.getBounds() && !map.getBounds().isEmpty()) {
+                        map.fitBounds(map.getBounds());
+                    }
+                }, 200);
+            }
+        }
+
+        function addStop() {
+            const input = document.getElementById('newStop');
+            const city = input.value.trim();
+            
+            if (city && !stopsData.find(s => s.city === city)) {
+                stopsData.push({
+                    city: city,
+                    priority: 'medium',
+                    order: stopsData.length
+                });
+                stops.push(city);
+                updateStopsList();
+                input.value = '';
+            }
+        }
+
+        function removeStop(city) {
+            stopsData = stopsData.filter(s => s.city !== city);
+            stops = stops.filter(s => s !== city);
+            updateStopsList();
+        }
+
+        function moveStopUp(index) {
+            if (index > 0) {
+                [stopsData[index], stopsData[index - 1]] = [stopsData[index - 1], stopsData[index]];
+                stops = stopsData.map(s => s.city);
+                updateStopsList();
+            }
+        }
+
+        function moveStopDown(index) {
+            if (index < stopsData.length - 1) {
+                [stopsData[index], stopsData[index + 1]] = [stopsData[index + 1], stopsData[index]];
+                stops = stopsData.map(s => s.city);
+                updateStopsList();
+            }
+        }
+
+        function updatePriority(city, priority) {
+            const stop = stopsData.find(s => s.city === city);
+            if (stop) {
+                stop.priority = priority;
+                updateStopsList();
+            }
+        }
+
+        function updateStopsList() {
+            const list = document.getElementById('stopsList');
+            list.innerHTML = '';
+            
+            stopsData.forEach((stopData, index) => {
+                const item = document.createElement('div');
+                item.className = `stop-item priority-${stopData.priority}`;
+                item.innerHTML = `
+                    <div class="stop-item-content">
+                        <span style="color: var(--text-muted); font-size: 0.9em;">${index + 1}.</span>
+                        <span>${stopData.city}</span>
+                    </div>
+                    <div class="stop-item-controls">
+                        <select class="priority-select" onchange="updatePriority('${stopData.city}', this.value)" value="${stopData.priority}">
+                            <option value="high" ${stopData.priority === 'high' ? 'selected' : ''}>High Priority</option>
+                            <option value="medium" ${stopData.priority === 'medium' ? 'selected' : ''}>Medium Priority</option>
+                            <option value="low" ${stopData.priority === 'low' ? 'selected' : ''}>Low Priority</option>
+                        </select>
+                        <button type="button" class="move-btn" onclick="moveStopUp(${index})" ${index === 0 ? 'disabled' : ''} title="Move Up">↑</button>
+                        <button type="button" class="move-btn" onclick="moveStopDown(${index})" ${index === stopsData.length - 1 ? 'disabled' : ''} title="Move Down">↓</button>
+                        <button type="button" class="remove-btn" onclick="removeStop('${stopData.city}')">Remove</button>
+                    </div>
+                `;
+                list.appendChild(item);
+            });
+        }
+
+        document.getElementById('newStop').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                addStop();
+            }
+        });
+
+        document.getElementById('routeForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const warehouse = document.getElementById('warehouse').value;
+            const routeType = document.getElementById('routeType').value;
+            
+            if (stops.length === 0) {
+                alert('Please add at least one delivery city');
+                return;
+            }
+
+            if (!apiKey || apiKey === '' || apiKey === 'your_api_key_here') {
+                document.getElementById('error').textContent = 'Error: Google Maps API key not configured. Please set your API key in the .env file and restart the server.';
+                document.getElementById('error').style.display = 'block';
+                document.getElementById('api-warning').style.display = 'block';
+                return;
+            }
+
+            document.getElementById('loading').style.display = 'block';
+            document.getElementById('error').style.display = 'none';
+            document.getElementById('config-info').style.display = 'none';
+            document.getElementById('optimizeBtn').disabled = true;
+
+            try {
+                // Geocode all addresses
+                const addresses = [warehouse, ...stops];
+                const geocodeResponse = await fetch('/geocode', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ addresses: addresses })
+                });
+
+                const geocodeData = await geocodeResponse.json();
+                
+                if (!geocodeResponse.ok) {
+                    throw new Error(geocodeData.error || 'Geocoding failed');
+                }
+
+                // Check if all addresses were geocoded
+                const failed = geocodeData.results.filter(r => r.error);
+                if (failed.length > 0) {
+                    throw new Error(`Could not find: ${failed.map(f => f.address).join(', ')}`);
+                }
+
+                // Prepare locations data with priorities for Dijkstra algorithm
+                const locations = geocodeData.results.map((result, index) => ({
+                    lat: result.lat,
+                    lng: result.lng,
+                    address: result.formatted_address,
+                    original_index: index
+                }));
+
+                // Get priorities from stopsData (warehouse is first, then stops)
+                const priorities = ['medium']; // Warehouse default priority
+                stops.forEach(city => {
+                    const stopData = stopsData.find(s => s.city === city);
+                    priorities.push(stopData ? stopData.priority : 'medium');
+                });
+
+                // Use Dijkstra's algorithm instead of Google Maps optimization
+                const routesResponse = await fetch('/get-routes', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        locations: locations,
+                        priorities: priorities,
+                        route_type: routeType === 'compare' ? 'compare' : routeType
+                    })
+                });
+
+                const routesData = await routesResponse.json();
+                
+                if (!routesResponse.ok) {
+                    throw new Error(routesData.error || 'Route calculation failed');
+                }
+
+                currentRoutes = routesData;
+
+                // Display results - use locations from geocodeData instead of origin/destination
+                const originLoc = geocodeData.results[0];
+                const destinationLoc = geocodeData.results[geocodeData.results.length - 1];
+                const waypointLocs = geocodeData.results.slice(1, -1);
+                
+                displayMap(originLoc, destinationLoc, waypointLocs, routesData, routeType);
+                displayRouteComparison(routesData, routeType);
+
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('config-info').style.display = 'none';
+                // Stay on config tab to show route comparison
+
+            } catch (err) {
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('error').textContent = 'Error: ' + err.message;
+                document.getElementById('error').style.display = 'block';
+            } finally {
+                document.getElementById('optimizeBtn').disabled = false;
+            }
+        });
+
+        function displayMap(origin, destination, waypoints, routesData, routeType) {
+            if (!map || typeof google === 'undefined') {
+                alert('Google Maps is not loaded. Please configure your API key.');
+                return;
+            }
+            
+            // Clear previous markers
+            if (mapMarkers) {
+                mapMarkers.forEach(marker => marker.setMap(null));
+                mapMarkers = [];
+            }
+
+            // Clear previous routes
+            if (routePolylines && routePolylines.length > 0) {
+                routePolylines.forEach(polyline => polyline.setMap(null));
+            }
+            routePolylines = [];
+
+            // Show toggle controls in map toolbar
+            const toggleControls = document.getElementById('route-toggle-controls');
+            const toggleButtonsContainer = document.getElementById('route-toggle-buttons');
+            if (toggleControls) {
+                toggleControls.style.display = 'block';
+                // Clear existing route toggle buttons
+                if (toggleButtonsContainer) {
+                    toggleButtonsContainer.innerHTML = '';
+                }
+                
+                if (routesData.routes && routesData.routes.length > 0) {
+                    routesData.routes.forEach((route, index) => {
+                        const btn = document.createElement('button');
+                        btn.className = 'toolbar-control';
+                        btn.id = `route-toggle-${index}`;
+                        btn.innerHTML = `<span>Route ${index + 1}</span>`;
+                        btn.onclick = () => toggleRouteOnMap(index);
+                        btn.style.cssText = 'width: 100%; justify-content: flex-start; padding: 8px; border-radius: 6px; background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--text); cursor: pointer;';
+                        if (toggleButtonsContainer) {
+                            toggleButtonsContainer.appendChild(btn);
+                        }
+                    });
+                }
+            }
+
+            // Display all routes using decoded polylines from Dijkstra algorithm
+            if (routesData.routes && routesData.routes.length > 0) {
+                const bounds = new google.maps.LatLngBounds();
+                
+                routesData.routes.forEach((route, index) => {
+                    const color = routeColors[index % routeColors.length];
+                    
+                    // Decode polyline from Dijkstra algorithm result
+                    if (route.polyline) {
+                        const decodedPath = decodePolyline(route.polyline);
+                        
+                        if (decodedPath && decodedPath.length > 0) {
+                            // Create polyline
+                            const polyline = new google.maps.Polyline({
+                                path: decodedPath,
+                                geodesic: true,
+                                strokeColor: color,
+                                strokeOpacity: 0.7,
+                                strokeWeight: 4,
+                                map: map,
+                                zIndex: index
+                            });
+
+                            routePolylines.push(polyline);
+                            
+                            // Extend bounds
+                            decodedPath.forEach(point => bounds.extend(point));
+                        }
+                    }
+                    
+                    // Also add markers for locations in the route
+                    if (route.locations && route.locations.length > 0) {
+                        route.locations.forEach((loc, locIndex) => {
+                            const marker = new google.maps.Marker({
+                                position: { lat: loc.lat, lng: loc.lng },
+                                map: map,
+                                label: {
+                                    text: String(locIndex + 1),
+                                    color: 'white',
+                                    fontWeight: 'bold'
+                                },
+                                title: loc.address || loc.formatted_address || `Location ${locIndex + 1}`
+                            });
+                            mapMarkers.push(marker);
+                            bounds.extend({ lat: loc.lat, lng: loc.lng });
+                        });
+                    }
+                });
+
+                // Fit map to show all routes
+                if (bounds.getNorthEast()) {
+                    map.fitBounds(bounds);
+                }
+            }
+        }
+
+        function toggleRouteOnMap(routeIndex) {
+            if (routePolylines[routeIndex]) {
+                const currentVisibility = routePolylines[routeIndex].getVisible();
+                routePolylines[routeIndex].setVisible(!currentVisibility);
+                
+                const btn = document.getElementById(`route-toggle-${routeIndex}`);
+                if (btn) {
+                    btn.classList.toggle('active', !currentVisibility);
+                }
+            }
+        }
+
+        function toggleAllRoutes() {
+            const showAll = routePolylines.some(p => !p.getVisible());
+            routePolylines.forEach((polyline, index) => {
+                polyline.setVisible(showAll);
+                const btn = document.getElementById(`route-toggle-${index}`);
+                if (btn) {
+                    btn.classList.toggle('active', showAll);
+                    btn.style.background = showAll ? 'var(--primary)' : 'var(--bg-tertiary)';
+                    btn.style.color = showAll ? 'white' : 'var(--text)';
+                }
+            });
+        }
+
+        function displayRouteOnMap(routeIndex) {
+            // First, switch to map tab using the new class names
+            document.querySelectorAll('.tab-panel').forEach(panel => {
+                panel.classList.remove('active');
+            });
+            document.querySelectorAll('.app-tab').forEach(btn => {
+                btn.classList.remove('active');
+                btn.setAttribute('aria-selected', 'false');
+            });
+
+            const mapTab = document.getElementById('map-tab');
+            const mapTabButton = document.querySelector('.app-tab[data-panel="map-tab"]');
+            
+            if (mapTab) mapTab.classList.add('active');
+            if (mapTabButton) {
+                mapTabButton.classList.add('active');
+                mapTabButton.setAttribute('aria-selected', 'true');
+            }
+            
+            // Get the route from currentRoutes
+            if (!currentRoutes || !currentRoutes.routes || routeIndex >= currentRoutes.routes.length) {
+                if (window.showToast) {
+                    window.showToast('Route not found', 'error');
+                } else {
+                    alert('Route not found');
+                }
+                return;
+            }
+            
+            const selectedRoute = currentRoutes.routes[routeIndex];
+            
+            // Clear previous routes and markers
+            if (routePolylines && routePolylines.length > 0) {
+                routePolylines.forEach(polyline => polyline.setMap(null));
+            }
+            routePolylines = [];
+            
+            if (mapMarkers && mapMarkers.length > 0) {
+                mapMarkers.forEach(marker => marker.setMap(null));
+            }
+            mapMarkers = [];
+            
+            // Wait for tab switch to complete, then display the route
+            setTimeout(() => {
+                if (!map || typeof google === 'undefined') {
+                    if (window.showToast) {
+                        window.showToast('Map not initialized. Please check your API key.', 'error');
+                    } else {
+                        alert('Map not initialized. Please check your API key.');
+                    }
+                    return;
+                }
+                
+                // Trigger map resize to ensure it renders correctly
+                google.maps.event.trigger(map, 'resize');
+                
+                // Display the selected route
+                if (selectedRoute.locations && selectedRoute.locations.length > 0) {
+                    const originLoc = selectedRoute.locations[0];
+                    const destLoc = selectedRoute.locations[selectedRoute.locations.length - 1];
+                    const waypointLocs = selectedRoute.locations.slice(1, -1);
+                    
+                    displayMap(originLoc, destLoc, waypointLocs, { routes: [selectedRoute] }, 'fastest');
+                    
+                    // Fit bounds again after resize
+                    setTimeout(() => {
+                        if (selectedRoute.locations && selectedRoute.locations.length > 0) {
+                            const bounds = new google.maps.LatLngBounds();
+                            selectedRoute.locations.forEach(loc => {
+                                bounds.extend({ lat: loc.lat, lng: loc.lng });
+                            });
+                            if (bounds.getNorthEast()) {
+                                map.fitBounds(bounds);
+                            }
+                        }
+                    }, 200);
+                } else if (selectedRoute.polyline) {
+                    // Fallback: decode polyline and display
+                    const decodedPath = decodePolyline(selectedRoute.polyline);
+                    if (decodedPath && decodedPath.length > 0) {
+                        const routeColor = routeColors[routeIndex % routeColors.length];
+                        const polyline = new google.maps.Polyline({
+                            path: decodedPath,
+                            geodesic: true,
+                            strokeColor: routeColor,
+                            strokeOpacity: 0.8,
+                            strokeWeight: 5,
+                            map: map,
+                            zIndex: 1000
+                        });
+                        routePolylines.push(polyline);
+                        
+                        const bounds = new google.maps.LatLngBounds();
+                        decodedPath.forEach(point => bounds.extend(point));
+                        if (bounds.getNorthEast()) {
+                            map.fitBounds(bounds);
+                        }
+                    }
+                }
+            }, 400);
+        }
+
+        function toggleTrafficLayer() {
+            const checkbox = document.getElementById('trafficLayerToggle');
+            if (trafficLayer) {
+                if (checkbox.checked) {
+                    trafficLayer.setMap(map);
+                } else {
+                    trafficLayer.setMap(null);
+                }
+            }
+        }
+
+        function displayRouteComparison(routesData, routeType) {
+            // Hide config info, show route comparison
+            const configInfo = document.getElementById('config-info');
+            if (configInfo) configInfo.style.display = 'none';
+            
+            const comparison = document.getElementById('routeComparison');
+            comparison.innerHTML = '';
+            comparison.style.display = 'block';
+
+            if (!routesData.routes || routesData.routes.length === 0) {
+                comparison.innerHTML = '<div class="empty-state"><p>No routes available</p></div>';
+                return;
+            }
+
+            routesData.routes.forEach((route, index) => {
+                const card = document.createElement('div');
+                card.className = 'route-card';
+                card.setAttribute('role', 'group');
+                card.setAttribute('aria-labelledby', `route-${index}-title`);
+                
+                let badges = [];
+                const routeTypeStr = route.route_type || '';
+                const isFastest = route === routesData.fastest || routeTypeStr.includes('fastest');
+                const isShortest = route === routesData.shortest || routeTypeStr.includes('shortest');
+                
+                if (isFastest) {
+                    badges.push('<span class="badge badge-fastest">⚡ Fastest</span>');
+                }
+                if (isShortest) {
+                    badges.push('<span class="badge badge-shortest">📏 Shortest</span>');
+                }
+                if (route === routesData.toll_free && !route.has_tolls) {
+                    badges.push('<span class="badge badge-tollfree">🛣️ No Tolls</span>');
+                }
+                if (route === routesData.most_fuel_efficient) {
+                    badges.push('<span class="badge badge-fuelefficient">⛽ Most Fuel Efficient</span>');
+                }
+                
+                const algorithmChip = route.algorithm ? `<span class="chip algorithm">${route.algorithm}</span>` : '';
+                
+                // Traffic status
+                const trafficSeverity = route.traffic_severity || 'none';
+                const trafficDot = `<span class="traffic-dot ${trafficSeverity}"></span>`;
+                const trafficStatus = route.duration_traffic_min ? 
+                    `${trafficDot} ${trafficSeverity.charAt(0).toUpperCase() + trafficSeverity.slice(1)}` : 
+                    `${trafficDot} No data`;
+                
+                // Best departure time
+                let departureTimeHtml = '';
+                if (route.best_departure_time) {
+                    const altTimes = route.best_departure_time.traffic_analysis && route.best_departure_time.traffic_analysis.length > 1 ?
+                        route.best_departure_time.traffic_analysis.slice(1, 4).map(t => 
+                            `<span class="chip" style="font-size: 0.7em; padding: 2px 6px;">${t.departure_time}</span>`
+                        ).join('') : '';
+                    departureTimeHtml = `
+                        <div class="stat-block">
+                            <div class="stat-label">Best Departure</div>
+                            <div class="stat-value highlight">${route.best_departure_time.best_departure_time || route.best_departure_time.best_departure_readable}</div>
+                            ${altTimes ? `<div style="margin-top: 4px; display: flex; gap: 4px; flex-wrap: wrap;">${altTimes}</div>` : ''}
+                        </div>
+                    `;
+                }
+                
+                // Obstacles
+                let obstaclesHtml = '';
+                if (route.obstacles && route.obstacles.length > 0) {
+                    obstaclesHtml = `
+                        <div style="grid-column: 1 / -1; margin-top: 8px; padding: 12px; background: var(--error-bg); border-radius: 8px; border-left: 3px solid var(--danger);">
+                            <strong style="color: var(--danger); font-size: 0.875em;">⚠️ Obstacles:</strong>
+                            ${route.obstacles.map(obs => `
+                                <div style="margin-top: 4px; font-size: 0.8125em; color: var(--text);">
+                                    ${obs.type.charAt(0).toUpperCase() + obs.type.slice(1)}: ${obs.instruction.replace(/<[^>]*>/g, '')}
+                                </div>
+                            `).join('')}
+                        </div>
+                    `;
+                }
+
+                card.innerHTML = `
+                    <div class="route-card-header">
+                        <h3 class="route-card-title" id="route-${index}-title">Route ${index + 1}</h3>
+                        <div class="badge-row">
+                            ${badges.join('')}
+                            ${algorithmChip}
+                        </div>
+                    </div>
+                    <div class="route-card-body">
+                        <div class="stat-block">
+                            <div class="stat-label">Distance</div>
+                            <div class="stat-value">${route.distance_km} km</div>
+                        </div>
+                        <div class="stat-block">
+                            <div class="stat-label">Duration</div>
+                            <div class="stat-value">${route.duration_min} min</div>
+                            <div style="font-size: 0.75em; color: var(--muted); margin-top: 2px;">
+                                ${(route.duration_min / 60).toFixed(1)} hours
+                            </div>
+                        </div>
+                        ${route.duration_traffic_min ? `
+                            <div class="stat-block">
+                                <div class="stat-label">With Traffic</div>
+                                <div class="stat-value">${route.duration_traffic_min.toFixed(0)} min</div>
+                                ${route.traffic_delay_min > 0 ? `
+                                    <div style="font-size: 0.75em; color: var(--danger); margin-top: 2px;">
+                                        +${route.traffic_delay_min.toFixed(0)} min delay
+                                    </div>
+                                ` : ''}
+                            </div>
+                        ` : ''}
+                        <div class="stat-block">
+                            <div class="stat-label">Traffic</div>
+                            <div class="stat-value traffic-status">${trafficStatus}</div>
+                        </div>
+                        <div class="stat-block">
+                            <div class="stat-label">Fuel Required</div>
+                            <div class="stat-value">${route.estimated_fuel_liters || 'N/A'} L</div>
+                        </div>
+                        <div class="stat-block">
+                            <div class="stat-label">Fuel Cost</div>
+                            <div class="stat-value highlight">₹${route.fuel_cost_rupees || 'N/A'}</div>
+                        </div>
+                        <div class="stat-block">
+                            <div class="stat-label">Efficiency</div>
+                            <div class="stat-value">${route.fuel_efficiency || route.truck_fuel_efficiency || 'N/A'} km/L</div>
+                        </div>
+                        <div class="stat-block">
+                            <div class="stat-label">Tolls</div>
+                            <div class="stat-value">${route.has_tolls ? '<span style="color: var(--danger);">Yes</span>' : '<span style="color: var(--success);">No</span>'}</div>
+                        </div>
+                        ${departureTimeHtml}
+                        ${obstaclesHtml}
+                    </div>
+                    <div class="route-card-footer">
+                        <button class="btn-route-action" onclick="event.stopPropagation(); displayRouteOnMap(${index});">
+                            <span>📍</span>
+                            <span>Show Route on Map</span>
+                        </button>
+                    </div>
+                `;
+
+                card.style.cursor = 'pointer';
+                card.onclick = (e) => {
+                    if (e.target.tagName === 'BUTTON' || e.target.closest('button')) {
+                        return;
+                    }
+                    displayRouteOnMap(index);
+                };
+
+                comparison.appendChild(card);
+            });
+        }
+    </script>
+</body>
+</html>
